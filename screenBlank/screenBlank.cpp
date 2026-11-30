@@ -1863,12 +1863,91 @@ static void IdentifyMonitors() {
 // Actions
 // ---------------------------------------------------------------------------
 
-static void BlankAll(ULONGLONG graceMs) {
+// A screen is "open" when it is connected and shows the desktop untouched: no blank, dim or off.
+static bool IsScreenOpen(const MonitorInfo& m) {
+    if (m.detached) return false;
+    Overlay* o = FindOverlay(m.device);
+    return !(o && !o->closing);
+}
+
+// True when screen `index` is open and no other screen is, i.e. blanking, dimming or turning it
+// off would leave nothing usable. Needs a fresh g_monitors.
+static bool IsLastOpenScreen(int index) {
+    if (index < 0 || index >= static_cast<int>(g_monitors.size())) return false;
+    if (!IsScreenOpen(g_monitors[static_cast<size_t>(index)])) return false;
+    for (size_t i = 0; i < g_monitors.size(); ++i)
+        if (static_cast<int>(i) != index && IsScreenOpen(g_monitors[i])) return false;
+    return true;
+}
+
+// Per-screen blank/dim/off must always leave one screen open. Returns true (and tells the
+// user) when the request has to be refused.
+static bool RefuseLastOpenScreen(int index) {
+    if (!IsLastOpenScreen(index)) return false;
+    Log(L"refused: screen " + std::to_wstring(index + 1) + L" is the last open screen");
+    Balloon(kAppName, L"This is the last open screen, so it can't be blanked, dimmed or turned off. "
+                      L"Turn another screen on first.");
+    return true;
+}
+
+// The screen that stays open when "all" screens are blanked or dimmed: the mouse's screen if it
+// is open, else any open screen, else the mouse's screen (which then gets opened). -1 = none.
+static int KeeperIndex() {
+    const int cur = CursorMonitorIndex();
+    const int n = static_cast<int>(g_monitors.size());
+    if (cur >= 0 && IsScreenOpen(g_monitors[static_cast<size_t>(cur)])) return cur;
+    for (int i = 0; i < n; ++i)
+        if (IsScreenOpen(g_monitors[static_cast<size_t>(i)])) return i;
+    if (cur >= 0 && !g_monitors[static_cast<size_t>(cur)].detached) return cur;
+    for (int i = 0; i < n; ++i)
+        if (!g_monitors[static_cast<size_t>(i)].detached) return i;
+    return -1;
+}
+
+static int ConnectedScreens() {
+    int n = 0;
+    for (const auto& m : g_monitors)
+        if (!m.detached) ++n;
+    return n;
+}
+
+static int OpenScreens() {
+    int n = 0;
+    for (const auto& m : g_monitors)
+        if (IsScreenOpen(m)) ++n;
+    return n;
+}
+
+// Safety net: if screens got blanked/dimmed/unplugged until none is open, open one.
+static void EnsureOneOpen() {
+    const int keep = KeeperIndex();
+    if (keep < 0 || IsScreenOpen(g_monitors[static_cast<size_t>(keep)])) return;
+    if (Overlay* o = FindOverlay(g_monitors[static_cast<size_t>(keep)].device)) {
+        Log(L"no open screen left: opening screen " + std::to_wstring(keep + 1));
+        CloseOverlay(o);
+    }
+}
+
+// Blanks every screen except one (see KeeperIndex): at least one screen always stays open.
+static void BlankAll(ULONGLONG graceMs, bool quiet = false) {
     RefreshMonitors();
-    for (const auto& m : g_monitors) ShowOverlay(m, MODE_BLANK, true);  // skips screens that are off
+    const int keep = KeeperIndex();
+    if (keep < 0 || ConnectedScreens() < 2) {
+        Log(L"refused: blank all with a single screen");
+        if (!quiet)
+            Balloon(kAppName, L"Only one screen is connected, and one screen always has to stay open.");
+        return;
+    }
+    for (size_t i = 0; i < g_monitors.size(); ++i) {
+        if (static_cast<int>(i) == keep) {
+            if (Overlay* o = FindOverlay(g_monitors[i].device)) CloseOverlay(o);
+            continue;
+        }
+        ShowOverlay(g_monitors[i], MODE_BLANK, true);  // skips screens that are off
+    }
     g_graceUntil = Now() + graceMs;
     GetCursorPos(&g_anchor);
-    g_pendingPowerOff = g_s.powerOff;
+    g_pendingPowerOff = false;  // never power every monitor down: one screen stays open
     UpdateState();
 }
 
@@ -1925,10 +2004,11 @@ static void WakeSession() {
 
 static void ToggleBlankAll(ULONGLONG graceMs) {
     RefreshMonitors();
-    bool allBlank = !g_monitors.empty();
+    bool anyBlank = false;
     for (const auto& m : g_monitors)
-        if (!m.detached && !IsActive(FindOverlay(m.device), MODE_BLANK)) allBlank = false;
-    if (SessionActive() || allBlank) WakeAll(true);
+        if (IsActive(FindOverlay(m.device), MODE_BLANK)) anyBlank = true;
+    // One screen always stays open, so "everything blanked" means all but one.
+    if (SessionActive() || (anyBlank && OpenScreens() <= 1)) WakeAll(true);
     else BlankAll(graceMs);
 }
 
@@ -1965,7 +2045,10 @@ static void ToggleMonitor(int index, int mode) {
     const auto& m = g_monitors[index];
     Overlay* o = FindOverlay(m.device);
     if (IsActive(o, mode)) CloseOverlay(o);
-    else ShowOverlay(m, mode, false);
+    else {
+        if (RefuseLastOpenScreen(index)) return;
+        ShowOverlay(m, mode, false);
+    }
     Sweep();
     UpdateState();
 }
@@ -1995,6 +2078,7 @@ static void SetMonitorMode(int index, int mode) {
                 index = static_cast<int>(i);
         if (index < 0) return;
     }
+    if (mode != 0 && RefuseLastOpenScreen(index)) return;
     if (mode == kModeOff) {
         TurnOffMonitor(static_cast<size_t>(index));
         return;
@@ -2024,13 +2108,23 @@ static void PowerOnAll() {
 
 static void ToggleDimAll() {
     RefreshMonitors();
-    bool allDim = !g_monitors.empty();
+    const int keep = KeeperIndex();
+    if (keep < 0 || ConnectedScreens() < 2) {
+        Log(L"refused: dim all with a single screen");
+        Balloon(kAppName, L"Only one screen is connected, and one screen always has to stay open.");
+        return;
+    }
+    bool anyDim = false;
     for (const auto& m : g_monitors)
-        if (!m.detached && !IsActive(FindOverlay(m.device), MODE_DIM)) allDim = false;
-    for (const auto& m : g_monitors) {
+        if (IsActive(FindOverlay(m.device), MODE_DIM)) anyDim = true;
+    // One screen always stays open, so "everything dimmed" means all but one.
+    const bool undim = anyDim && OpenScreens() <= 1;
+    for (size_t i = 0; i < g_monitors.size(); ++i) {
+        const auto& m = g_monitors[i];
         if (m.detached) continue;
         Overlay* o = FindOverlay(m.device);
-        if (allDim) { if (o) CloseOverlay(o); }
+        if (static_cast<int>(i) == keep) { if (o && !undim) CloseOverlay(o); continue; }
+        if (undim) { if (IsActive(o, MODE_DIM)) CloseOverlay(o); }
         else ShowOverlay(m, MODE_DIM, false);
     }
     Sweep();
@@ -2053,6 +2147,7 @@ static void OnDisplayChanged() {
         for (const auto& m : g_monitors)
             if (!m.detached && !FindOverlay(m.device))
                 ShowOverlay(m, MODE_BLANK, true);
+    EnsureOneOpen();
     UpdateState();
 }
 
@@ -2089,7 +2184,7 @@ static void IdleTick() {
     idle = std::min(idle, Now() - g_lastWake);
     if (idle < static_cast<ULONGLONG>(g_s.idleMinutes) * 60000ULL) return;
     if (g_s.idleRespectBusy && SomethingWantsDisplay()) return;
-    BlankAll(300);
+    BlankAll(300, true);
 }
 
 static void RegisterHotkeys(bool report) {
@@ -2355,9 +2450,10 @@ static LRESULT CALLBACK MapProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         AppendMenuW(m, MF_STRING | MF_GRAYED, 0, (std::to_wstring(i + 1) + L"  " + MenuEscape(name)).c_str());
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING | (st == ST_ON ? MF_GRAYED : 0), C_ON, L"On");
-        AppendMenuW(m, MF_STRING | (st == ST_DIM ? MF_CHECKED : 0), C_DIM, L"Dim");
-        AppendMenuW(m, MF_STRING | (st == ST_BLANK ? MF_CHECKED : 0), C_BLANK, L"Blank");
-        AppendMenuW(m, MF_STRING | (st == ST_OFF ? MF_CHECKED : 0), C_OFF, L"Off");
+        const UINT keep = IsLastOpenScreen(i) ? MF_GRAYED : 0;  // the last open screen must stay open
+        AppendMenuW(m, MF_STRING | keep | (st == ST_DIM ? MF_CHECKED : 0), C_DIM, L"Dim");
+        AppendMenuW(m, MF_STRING | keep | (st == ST_BLANK ? MF_CHECKED : 0), C_BLANK, L"Blank");
+        AppendMenuW(m, MF_STRING | keep | (st == ST_OFF ? MF_CHECKED : 0), C_OFF, L"Off");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, C_POWER, L"Power on (wake it from standby)");
         HMENU sub = CreatePopupMenu();
@@ -2430,10 +2526,13 @@ static void RefreshScreensWindow() {
     }
     SetDlgItemTextW(g_hScreens, IDC_SEL_LABEL, label.c_str());
     EnableWindow(GetDlgItem(g_hScreens, IDC_SEL_ON), st >= 0 && st != ST_ON);
-    EnableWindow(GetDlgItem(g_hScreens, IDC_SEL_DIM), st >= 0 && st != ST_DIM);
-    EnableWindow(GetDlgItem(g_hScreens, IDC_SEL_BLANK), st >= 0 && st != ST_BLANK);
-    EnableWindow(GetDlgItem(g_hScreens, IDC_SEL_OFF), st >= 0 && st != ST_OFF);
+    const bool lastOpen = IsLastOpenScreen(g_selMon);  // must stay open
+    EnableWindow(GetDlgItem(g_hScreens, IDC_SEL_DIM), st >= 0 && st != ST_DIM && !lastOpen);
+    EnableWindow(GetDlgItem(g_hScreens, IDC_SEL_BLANK), st >= 0 && st != ST_BLANK && !lastOpen);
+    EnableWindow(GetDlgItem(g_hScreens, IDC_SEL_OFF), st >= 0 && st != ST_OFF && !lastOpen);
     EnableWindow(GetDlgItem(g_hScreens, IDC_ALL_WAKE), dim + blank + off > 0);
+    EnableWindow(GetDlgItem(g_hScreens, IDC_ALL_BLANK), SessionActive() || ConnectedScreens() > 1);
+    EnableWindow(GetDlgItem(g_hScreens, IDC_ALL_DIM), ConnectedScreens() > 1);
 
     if (!g_monitors.empty()) {
         int method = OffMethodFor(g_monitors[static_cast<size_t>(g_selMon)].name);
@@ -2800,11 +2899,13 @@ static void ShowTrayMenu(POINT pt) {
     AddItem(menu, ID_SCREENS_WINDOW, L"Screens...");
     AddItem(menu, ID_SETTINGS_WINDOW, L"Settings...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AddItem(menu, ID_BLANK_ALL, WithHotkey(SessionActive() ? L"Wake all screens" : L"Blank all screens", g_s.hkBlank));
+    AddItem(menu, ID_BLANK_ALL, WithHotkey(SessionActive() ? L"Wake all screens" : L"Blank all screens", g_s.hkBlank),
+            false, SessionActive() || ConnectedScreens() > 1);
     AddItem(menu, ID_BLANK_OTHERS, WithHotkey(L"Blank all except this screen", g_s.hkOthers), false,
             g_monitors.size() > 1);
-    AddItem(menu, ID_BLANK_CURSOR, WithHotkey(L"Blank this screen", g_s.hkCursor));
-    AddItem(menu, ID_DIM_ALL, WithHotkey(L"Dim all screens", g_s.hkDim));
+    AddItem(menu, ID_BLANK_CURSOR, WithHotkey(L"Blank this screen", g_s.hkCursor), false,
+            !IsLastOpenScreen(CursorMonitorIndex()));
+    AddItem(menu, ID_DIM_ALL, WithHotkey(L"Dim all screens", g_s.hkDim), false, ConnectedScreens() > 1);
     if (anything) AddItem(menu, ID_WAKE_ALL, L"Wake everything");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
@@ -2812,8 +2913,9 @@ static void ShowTrayMenu(POINT pt) {
     HMENU dimMon = CreatePopupMenu();
     for (size_t i = 0; i < g_monitors.size() && i < 100; ++i) {
         Overlay* o = FindOverlay(g_monitors[i].device);
-        AddItem(blankMon, ID_MON_BLANK_BASE + static_cast<UINT>(i), MonitorLabel(i), IsActive(o, MODE_BLANK));
-        AddItem(dimMon, ID_MON_DIM_BASE + static_cast<UINT>(i), MonitorLabel(i), IsActive(o, MODE_DIM));
+        const bool keep = !IsLastOpenScreen(static_cast<int>(i));  // last open screen can't be blanked/dimmed
+        AddItem(blankMon, ID_MON_BLANK_BASE + static_cast<UINT>(i), MonitorLabel(i), IsActive(o, MODE_BLANK), keep);
+        AddItem(dimMon, ID_MON_DIM_BASE + static_cast<UINT>(i), MonitorLabel(i), IsActive(o, MODE_DIM), keep);
     }
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(blankMon), L"Blank screen");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(dimMon), L"Dim screen");
