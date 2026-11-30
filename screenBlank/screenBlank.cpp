@@ -2,11 +2,11 @@
 //
 // A tray app that covers monitors with pure black, topmost windows. On OLED a
 // black pixel is an unlit pixel, and on LCD it is as dark as the panel gets
-// without backlight control. Works per monitor, wakes on input (or only on a
-// hotkey), can auto-blank on idle, and can additionally ask monitors to power
-// down through Windows or DDC/CI.
+// without backlight control. Works per monitor and can additionally put a monitor
+// into standby or power it off over DDC/CI. One screen always stays open: the last
+// open screen can't be blanked, dimmed or turned off.
 //
-// Build: build.bat (MSVC). Whole program is this file.
+// Build: build.bat (MSVC). Whole program is this file; the Explorer menu is menuext.cpp.
 
 #ifndef UNICODE
 #define UNICODE
@@ -64,7 +64,6 @@ static const ULONG_PTR kCopyDataTag   = 0x53424C4B; // 'SBLK'
 
 enum : UINT {
     WM_TRAY = WM_APP + 1,
-    WM_APP_WAKE,
     WM_APP_CLOSE_OVERLAY,
     WM_APP_RUN_PENDING,
 };
@@ -81,44 +80,31 @@ enum OffMethod : int {
 enum : UINT_PTR {
     TIMER_ANIM = 1,
     TIMER_TOPMOST,
-    TIMER_IDLE,
+    TIMER_POLL,
     TIMER_CLOCK,
     TIMER_DISPLAY,
     TIMER_RESTORE_WINDOWS_1,
     TIMER_RESTORE_WINDOWS_2,
 };
 
-enum : int { HK_BLANK = 1, HK_OTHERS, HK_CURSOR, HK_DIM };
+enum : int { HK_OTHERS = 1, HK_CURSOR };
 
-enum WakeMode : int { WAKE_ANY = 0, WAKE_KEYBOARD = 1, WAKE_HOTKEY = 2 };
 enum OverlayMode : int { MODE_BLANK = 1, MODE_DIM = 2 };
 enum TrayState : int { TRAY_IDLE = 0, TRAY_BLANK = 1, TRAY_DIM = 2 };
 
 enum : UINT {
-    ID_BLANK_ALL = 100,
-    ID_BLANK_OTHERS,
+    ID_BLANK_OTHERS = 100,
     ID_BLANK_CURSOR,
-    ID_DIM_ALL,
     ID_WAKE_ALL,
     ID_IDENTIFY,
 
-    ID_WAKE_ANY = 120,
-    ID_WAKE_KEYBOARD,
-    ID_WAKE_HOTKEY,
-
     ID_DIM_LEVEL_BASE = 140,  // + index into kDimLevels
-    ID_IDLE_BASE      = 160,  // + index into kIdleMinutes
 
     ID_OPT_FADE = 200,
     ID_OPT_CURSOR,
     ID_OPT_CLOCK,
     ID_OPT_AWAKE,
-    ID_OPT_POWEROFF,
     ID_OPT_DDC,
-    ID_OPT_LOCK,
-    ID_OPT_RESPECT,
-    ID_OPT_SWALLOW,
-    ID_OPT_INJECTED,
 
     ID_SCREENS_WINDOW = 290,
     ID_SETTINGS_WINDOW,
@@ -134,7 +120,6 @@ enum : UINT {
 };
 
 static const int kDimLevels[]  = {20, 35, 50, 65, 80, 90};
-static const int kIdleMinutes[] = {0, 1, 2, 5, 10, 15, 30, 60};
 
 // ---------------------------------------------------------------------------
 // Types
@@ -146,25 +131,16 @@ struct Hotkey {
 };
 
 struct Settings {
-    Hotkey hkBlank, hkOthers, hkCursor, hkDim;
-    int  wakeMode = WAKE_ANY;
-    int  mouseThreshold = 30;
-    int  graceMs = 1000;
-    bool swallowWake = true;
-    bool ignoreInjected = true;
+    Hotkey hkOthers, hkCursor;
     bool fade = true;
     int  fadeMs = 300;
     int  dimPercent = 60;
-    int  idleMinutes = 0;
-    bool idleRespectBusy = true;
     bool hideCursor = true;
     bool showClock = false;
     int  clockBrightness = 48;
     bool keepAwake = true;
-    bool powerOff = false;
     bool ddc = false;
     int  ddcValue = 4;
-    bool lockOnWake = false;
 };
 
 struct MonitorInfo {
@@ -187,7 +163,6 @@ struct Overlay {
     std::wstring device;
     HWND hwnd = nullptr;
     int  mode = MODE_BLANK;
-    bool wakeOnInput = false;  // part of a "blank all" session
     bool closing = false;
     int  alpha = 0;
     int  target = 255;
@@ -222,21 +197,12 @@ static std::vector<DISPLAYCONFIG_MODE_INFO> g_cfgModes;
 static std::vector<Overlay*>    g_overlays;
 static std::vector<HWND>        g_identify;
 
-static HHOOK     g_kbHook;
-static HHOOK     g_msHook;
-static ULONGLONG g_graceUntil;
-static ULONGLONG g_lastWake;
-static POINT     g_anchor;
-static UINT      g_modState;
-static bool      g_pendingPowerOff;
-static bool      g_monitorsPoweredOff;  // SC_MONITORPOWER sent; needs a nudge to come back
-
 static HWND      g_hScreens;      // Screens window (modeless dialog)
 static HWND      g_hSettings;     // Settings window (modeless dialog)
 static HWND      g_hMap;          // monitor map control inside the Screens window
 static int       g_selMon;        // selected monitor in the map
 static std::vector<RECT> g_mapRects;
-static WORD      g_hkShown[4];    // hotkey-control values loaded into the Settings window
+static WORD      g_hkShown[2];    // hotkey-control values loaded into the Settings window
 
 static void RefreshScreensWindow();
 
@@ -279,8 +245,6 @@ static bool FileExists(const std::wstring& p) {
     DWORD a = GetFileAttributesW(p.c_str());
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
-
-static ULONGLONG Now() { return GetTickCount64(); }
 
 static std::wstring MenuEscape(const std::wstring& s) {
     std::wstring out;
@@ -407,53 +371,28 @@ static const char kDefaultIni[] =
     "; PageDown, Up, Down, Left, Right. Use None to disable a hotkey.\r\n"
     "\r\n"
     "[Hotkeys]\r\n"
-    "; Blank every screen (press again to wake)\r\n"
-    "BlankAll=Ctrl+Alt+B\r\n"
     "; Blank every screen except the one the mouse is on\r\n"
     "BlankOthers=Ctrl+Alt+O\r\n"
     "; Blank / unblank only the screen the mouse is on\r\n"
     "BlankCursorMonitor=Ctrl+Alt+M\r\n"
-    "; Dim every screen (click-through, you can keep working)\r\n"
-    "DimAll=Ctrl+Alt+D\r\n"
     "\r\n"
     "[Settings]\r\n"
-    "; What wakes screens blanked with BlankAll:\r\n"
-    ";   any      - any key, mouse click, or mouse movement\r\n"
-    ";   keyboard - keys only (mouse is ignored)\r\n"
-    ";   hotkey   - only the BlankAll hotkey; every other key and click is blocked\r\n"
-    "WakeOn=any\r\n"
-    "; Pixels the mouse must travel before it wakes the screens\r\n"
-    "MouseThreshold=30\r\n"
-    "; Milliseconds after blanking during which input is ignored\r\n"
-    "GraceMs=1000\r\n"
-    "; Swallow the key/click that wakes the screens so it doesn't reach the app below\r\n"
-    "SwallowWakeInput=1\r\n"
-    "; Ignore synthetic input (mouse jigglers, automation tools) when deciding to wake\r\n"
-    "IgnoreInjectedInput=1\r\n"
     "Fade=1\r\n"
     "FadeMs=300\r\n"
     "; Dim strength in percent (10-95)\r\n"
     "DimPercent=60\r\n"
-    "; Blank all screens after this many idle minutes (0 = off)\r\n"
-    "IdleMinutes=0\r\n"
-    "; Don't auto-blank while a video plays or a fullscreen app/presentation runs\r\n"
-    "IdleRespectBusy=1\r\n"
     "HideCursor=1\r\n"
     "; Faint clock that jumps to a new spot every 30 seconds (burn-in safe)\r\n"
     "ShowClock=0\r\n"
     "; Clock gray level (10-255)\r\n"
     "ClockBrightness=48\r\n"
-    "; Keep the PC from sleeping while screens are blanked\r\n"
+    "; Keep the PC from sleeping while a screen is blanked\r\n"
     "KeepAwake=1\r\n"
-    "; After blanking all screens, also ask Windows to power the monitors down\r\n"
-    "PowerOff=0\r\n"
     "; Experimental: put each blanked monitor into standby over DDC/CI\r\n"
     "DdcStandby=0\r\n"
     "; Preferred DDC/CI power mode: 2 standby, 3 suspend, 4 off. Mode 5 (hard off) is never\r\n"
     "; used: many monitors only come back from it with their power button.\r\n"
     "DdcPowerValue=4\r\n"
-    "; Lock Windows when screens wake from a BlankAll session\r\n"
-    "LockOnWake=0\r\n"
     "\r\n"
     "; How \"Off\" turns each screen off, by screen name.\r\n"
     "; Set from the Screens window. 0 auto (standby if supported, else black),\r\n"
@@ -518,64 +457,84 @@ static Hotkey LoadHotkey(const wchar_t* key, const wchar_t* def) {
     return h;
 }
 
-static const wchar_t* WakeModeName(int m) {
-    return m == WAKE_KEYBOARD ? L"keyboard" : m == WAKE_HOTKEY ? L"hotkey" : L"any";
-}
-
 static void LoadSettings() {
     EnsureIniExists();
     Settings s;
-    s.hkBlank  = LoadHotkey(L"BlankAll", L"Ctrl+Alt+B");
     s.hkOthers = LoadHotkey(L"BlankOthers", L"Ctrl+Alt+O");
     s.hkCursor = LoadHotkey(L"BlankCursorMonitor", L"Ctrl+Alt+M");
-    s.hkDim    = LoadHotkey(L"DimAll", L"Ctrl+Alt+D");
 
-    std::wstring wake = Lower(IniStr(L"Settings", L"WakeOn", L"any"));
-    s.wakeMode = wake == L"keyboard" ? WAKE_KEYBOARD : wake == L"hotkey" ? WAKE_HOTKEY : WAKE_ANY;
-    // Hotkey-only wake with no hotkey would leave no way back but Ctrl+Alt+Del.
-    if (s.wakeMode == WAKE_HOTKEY && !s.hkBlank.vk) s.wakeMode = WAKE_KEYBOARD;
-
-    s.mouseThreshold  = IniInt(L"MouseThreshold", 30, 1, 2000);
-    s.graceMs         = IniInt(L"GraceMs", 1000, 0, 10000);
-    s.swallowWake     = IniBool(L"SwallowWakeInput", true);
-    s.ignoreInjected  = IniBool(L"IgnoreInjectedInput", true);
     s.fade            = IniBool(L"Fade", true);
     s.fadeMs          = IniInt(L"FadeMs", 300, 50, 5000);
     s.dimPercent      = IniInt(L"DimPercent", 60, 10, 95);
-    s.idleMinutes     = IniInt(L"IdleMinutes", 0, 0, 1440);
-    s.idleRespectBusy = IniBool(L"IdleRespectBusy", true);
     s.hideCursor      = IniBool(L"HideCursor", true);
     s.showClock       = IniBool(L"ShowClock", false);
     s.clockBrightness = IniInt(L"ClockBrightness", 48, 10, 255);
     s.keepAwake       = IniBool(L"KeepAwake", true);
-    s.powerOff        = IniBool(L"PowerOff", false);
     s.ddc             = IniBool(L"DdcStandby", false);
     s.ddcValue        = IniInt(L"DdcPowerValue", 4, 2, 4);
-    s.lockOnWake      = IniBool(L"LockOnWake", false);
     g_s = s;
+    RememberIniTime();
+}
+
+// Older versions had Blank all, Dim all, wake modes, auto-blank and power-off. Drop those keys
+// (and the comment lines above them) from an existing settings.ini so it doesn't describe
+// options that no longer exist.
+static void RemoveObsoleteIniKeys() {
+    static const char* const kObsolete[] = {"BlankAll", "DimAll", "WakeOn", "MouseThreshold", "GraceMs",
+                                            "SwallowWakeInput", "IgnoreInjectedInput", "IdleMinutes",
+                                            "IdleRespectBusy", "PowerOff", "LockOnWake"};
+    HANDLE f = CreateFileW(g_ini.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    std::string text;
+    char buf[8192];
+    DWORD got = 0;
+    while (ReadFile(f, buf, sizeof(buf), &got, nullptr) && got) text.append(buf, got);
+    CloseHandle(f);
+
+    std::vector<std::string> lines;
+    for (size_t pos = 0; pos < text.size();) {
+        size_t nl = text.find('\n', pos);
+        if (nl == std::string::npos) { lines.push_back(text.substr(pos)); break; }
+        lines.push_back(text.substr(pos, nl - pos + 1));
+        pos = nl + 1;
+    }
+    auto isObsolete = [&](const std::string& line) {
+        for (const char* k : kObsolete) {
+            size_t n = strlen(k);
+            if (line.compare(0, n, k) == 0 && line.size() > n && (line[n] == '=' || line[n] == ' ')) return true;
+        }
+        return false;
+    };
+    std::vector<bool> drop(lines.size(), false);
+    bool any = false;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (!isObsolete(lines[i])) continue;
+        any = drop[i] = true;
+        for (size_t j = i; j > 0 && lines[j - 1].compare(0, 1, ";") == 0; --j) drop[j - 1] = true;
+    }
+    if (!any) return;
+    std::string out;
+    for (size_t i = 0; i < lines.size(); ++i)
+        if (!drop[i]) out += lines[i];
+    HANDLE w = CreateFileW(g_ini.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (w == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    WriteFile(w, out.data(), static_cast<DWORD>(out.size()), &written, nullptr);
+    CloseHandle(w);
     RememberIniTime();
 }
 
 static void SaveSettings() {
     auto hk = [](const Hotkey& h) { std::wstring s = FormatHotkey(h); return s.empty() ? std::wstring(L"None") : s; };
-    IniWrite(L"Hotkeys", L"BlankAll", hk(g_s.hkBlank));
     IniWrite(L"Hotkeys", L"BlankOthers", hk(g_s.hkOthers));
     IniWrite(L"Hotkeys", L"BlankCursorMonitor", hk(g_s.hkCursor));
-    IniWrite(L"Hotkeys", L"DimAll", hk(g_s.hkDim));
-    IniWrite(L"Settings", L"WakeOn", WakeModeName(g_s.wakeMode));
-    IniWriteInt(L"MouseThreshold", g_s.mouseThreshold);
-    IniWriteBool(L"SwallowWakeInput", g_s.swallowWake);
-    IniWriteBool(L"IgnoreInjectedInput", g_s.ignoreInjected);
     IniWriteBool(L"Fade", g_s.fade);
     IniWriteInt(L"DimPercent", g_s.dimPercent);
-    IniWriteInt(L"IdleMinutes", g_s.idleMinutes);
-    IniWriteBool(L"IdleRespectBusy", g_s.idleRespectBusy);
     IniWriteBool(L"HideCursor", g_s.hideCursor);
     IniWriteBool(L"ShowClock", g_s.showClock);
     IniWriteBool(L"KeepAwake", g_s.keepAwake);
-    IniWriteBool(L"PowerOff", g_s.powerOff);
     IniWriteBool(L"DdcStandby", g_s.ddc);
-    IniWriteBool(L"LockOnWake", g_s.lockOnWake);
     WritePrivateProfileStringW(nullptr, nullptr, nullptr, g_ini.c_str()); // flush cache
     RememberIniTime();
 }
@@ -1423,10 +1382,7 @@ static std::wstring TrayTip(int state) {
         if (o->closing) continue;
         (o->mode == MODE_BLANK ? blank : dim)++;
     }
-    if (state == TRAY_IDLE) {
-        std::wstring hk = FormatHotkey(g_s.hkBlank);
-        return std::wstring(kAppName) + (hk.empty() ? L"" : L" - " + hk + L" blanks all screens");
-    }
+    if (state == TRAY_IDLE) return kAppName;
     std::wstring s = kAppName;
     if (blank) s += L" - " + std::to_wstring(blank) + (blank == 1 ? L" screen blanked" : L" screens blanked");
     if (dim) s += L" - " + std::to_wstring(dim) + (dim == 1 ? L" screen dimmed" : L" screens dimmed");
@@ -1483,88 +1439,6 @@ static void Balloon(const std::wstring& title, const std::wstring& text) {
 }
 
 // ---------------------------------------------------------------------------
-// Input hooks (active only while a "blank all" session runs)
-// ---------------------------------------------------------------------------
-
-static UINT ModBit(DWORD vk) {
-    switch (vk) {
-    case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL: return MOD_CONTROL;
-    case VK_MENU: case VK_LMENU: case VK_RMENU: return MOD_ALT;
-    case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT: return MOD_SHIFT;
-    case VK_LWIN: case VK_RWIN: return MOD_WIN;
-    }
-    return 0;
-}
-
-static void RequestWake() { PostMessageW(g_main, WM_APP_WAKE, 0, 0); }
-
-static LRESULT CALLBACK KeyboardHook(int code, WPARAM wp, LPARAM lp) {
-    if (code == HC_ACTION) {
-        const auto* k = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
-        const bool down = wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN;
-        if (UINT bit = ModBit(k->vkCode)) {
-            if (down) g_modState |= bit; else g_modState &= ~bit;
-        }
-        const bool injected = (k->flags & LLKHF_INJECTED) != 0;
-        // Key-ups always pass, so no key is ever left "stuck" for the app below.
-        if (down && !(injected && g_s.ignoreInjected) && Now() >= g_graceUntil) {
-            if (g_s.wakeMode == WAKE_HOTKEY) {
-                if (k->vkCode == g_s.hkBlank.vk && g_modState == g_s.hkBlank.mods) RequestWake();
-                return 1; // locked: nothing reaches the apps underneath
-            }
-            RequestWake();
-            if (g_s.swallowWake) return 1;
-        }
-    }
-    return CallNextHookEx(nullptr, code, wp, lp);
-}
-
-static LRESULT CALLBACK MouseHook(int code, WPARAM wp, LPARAM lp) {
-    if (code == HC_ACTION) {
-        const auto* m = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
-        const bool injected = (m->flags & LLMHF_INJECTED) != 0;
-        if (!(injected && g_s.ignoreInjected)) {
-            if (Now() < g_graceUntil) {
-                g_anchor = m->pt;  // follow the hand until the grace period ends
-            } else {
-                switch (wp) {
-                case WM_MOUSEMOVE: {
-                    if (g_s.wakeMode == WAKE_ANY) {
-                        long dx = m->pt.x - g_anchor.x, dy = m->pt.y - g_anchor.y;
-                        long t = g_s.mouseThreshold;
-                        if (dx * dx + dy * dy > t * t) RequestWake();
-                    }
-                    break;
-                }
-                case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_XBUTTONDOWN:
-                case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
-                    if (g_s.wakeMode == WAKE_ANY) RequestWake();
-                    if (g_s.wakeMode != WAKE_ANY || g_s.swallowWake) return 1;
-                    break;
-                }
-            }
-        }
-    }
-    return CallNextHookEx(nullptr, code, wp, lp);
-}
-
-static void InstallHooks() {
-    if (g_kbHook) return;
-    g_modState = 0;
-    const DWORD mods[] = {VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN};
-    for (DWORD vk : mods)
-        if (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) g_modState |= ModBit(vk);
-    g_kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHook, g_inst, 0);
-    g_msHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHook, g_inst, 0);
-}
-
-static void RemoveHooks() {
-    if (g_kbHook) UnhookWindowsHookEx(g_kbHook);
-    if (g_msHook) UnhookWindowsHookEx(g_msHook);
-    g_kbHook = g_msHook = nullptr;
-}
-
-// ---------------------------------------------------------------------------
 // Overlays
 // ---------------------------------------------------------------------------
 
@@ -1575,12 +1449,6 @@ static Overlay* FindOverlay(const std::wstring& device) {
 }
 
 static bool IsActive(const Overlay* o, int mode) { return o && !o->closing && o->mode == mode; }
-
-static bool SessionActive() {
-    for (auto* o : g_overlays)
-        if (!o->closing && o->wakeOnInput) return true;
-    return false;
-}
 
 static int TargetAlpha(int mode) { return mode == MODE_BLANK ? 255 : g_s.dimPercent * 255 / 100; }
 
@@ -1596,8 +1464,7 @@ static void ApplyAlpha(Overlay* o) {
     if (o->hwnd) SetLayeredWindowAttributes(o->hwnd, 0, static_cast<BYTE>(o->alpha), LWA_ALPHA);
 }
 
-static void ShowOverlay(const MonitorInfo& m, int mode, bool wakeOnInput, bool sleep = false,
-                        int offMethod = OFF_AUTO) {
+static void ShowOverlay(const MonitorInfo& m, int mode, bool sleep = false, int offMethod = OFF_AUTO) {
     if (m.detached) return;
     if (mode != MODE_BLANK) sleep = false;
     Overlay* o = FindOverlay(m.device);
@@ -1615,7 +1482,6 @@ static void ShowOverlay(const MonitorInfo& m, int mode, bool wakeOnInput, bool s
         o->mode = mode;
         o->sleep = sleep;
         o->offMethod = offMethod;
-        o->wakeOnInput = wakeOnInput;
         o->target = TargetAlpha(mode);
         o->alpha = g_s.fade ? 0 : o->target;
         DWORD ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE;
@@ -1633,7 +1499,6 @@ static void ShowOverlay(const MonitorInfo& m, int mode, bool wakeOnInput, bool s
     } else {
         o->closing = false;
         o->mode = mode;
-        o->wakeOnInput = wakeOnInput;
         o->target = TargetAlpha(mode);
         if (!g_s.fade) { o->alpha = o->target; ApplyAlpha(o); }
         SetClickThrough(o->hwnd, mode == MODE_DIM);
@@ -1649,7 +1514,6 @@ static void ShowOverlay(const MonitorInfo& m, int mode, bool wakeOnInput, bool s
 static void CloseOverlay(Overlay* o) {
     if (o->closing) return;
     o->closing = true;
-    o->wakeOnInput = false;
     o->target = 0;
     OverlayDdcRestore(o);
     if (o->hwnd) {
@@ -1684,7 +1548,6 @@ static void UpdateState() {
         if (o->closing) continue;
         if (o->mode == MODE_BLANK) anyBlank = true; else anyDim = true;
     }
-    if (SessionActive()) InstallHooks(); else RemoveHooks();
     SetThreadExecutionState(g_s.keepAwake && anyBlank ? (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) : ES_CONTINUOUS);
     if (!g_overlays.empty()) SetTimer(g_main, TIMER_TOPMOST, 1500, nullptr);
     else KillTimer(g_main, TIMER_TOPMOST);
@@ -1707,25 +1570,6 @@ static void AnimTick() {
     Sweep();
     if (busy) return;
     KillTimer(g_main, TIMER_ANIM);
-    if (g_pendingPowerOff) {
-        g_pendingPowerOff = false;
-        if (SessionActive()) {
-            PostMessageW(g_main, WM_SYSCOMMAND, SC_MONITORPOWER, 2);
-            g_monitorsPoweredOff = true;
-        }
-    }
-}
-
-// Windows only turns monitors back on for input; waking from a hotkey, the tray or the
-// command line has to nudge it.
-static void PowerMonitorsOn() {
-    if (!g_monitorsPoweredOff) return;
-    g_monitorsPoweredOff = false;
-    SetThreadExecutionState(ES_DISPLAY_REQUIRED);
-    INPUT in{};
-    in.type = INPUT_MOUSE;
-    in.mi.dwFlags = MOUSEEVENTF_MOVE;  // zero-distance move: wakes displays, cursor stays put
-    SendInput(1, &in, sizeof(in));
 }
 
 static void ReassertTopmost() {
@@ -1781,8 +1625,8 @@ static LRESULT CALLBACK OverlayProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         else SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         return TRUE;
     case WM_LBUTTONDBLCLK:
-        // A screen blanked on its own (not part of "blank all") wakes on double-click.
-        if (o && !o->wakeOnInput) PostMessageW(g_main, WM_APP_CLOSE_OVERLAY, 0, reinterpret_cast<LPARAM>(o));
+        // A blanked screen wakes on double-click.
+        if (o) PostMessageW(g_main, WM_APP_CLOSE_OVERLAY, 0, reinterpret_cast<LPARAM>(o));
         return 0;
     case WM_DPICHANGED:
         return 0;  // positioned in physical pixels; ignore the suggested rect
@@ -1948,13 +1792,6 @@ static int ConnectedScreens() {
     return n;
 }
 
-static int OpenScreens() {
-    int n = 0;
-    for (const auto& m : g_monitors)
-        if (IsScreenOpen(m)) ++n;
-    return n;
-}
-
 // Tells the Explorer menu DLL which screens are connected and which are open, so it can gray
 // out entries that would blank or turn off the last open screen.
 static void PublishMenuState() {
@@ -1982,30 +1819,7 @@ static void EnsureOneOpen() {
     }
 }
 
-// Blanks every screen except one (see KeeperIndex): at least one screen always stays open.
-static void BlankAll(ULONGLONG graceMs, bool quiet = false) {
-    RefreshMonitors();
-    const int keep = KeeperIndex();
-    if (keep < 0 || ConnectedScreens() < 2) {
-        Log(L"refused: blank all with a single screen");
-        if (!quiet)
-            Balloon(kAppName, L"Only one screen is connected, and one screen always has to stay open.");
-        return;
-    }
-    for (size_t i = 0; i < g_monitors.size(); ++i) {
-        if (static_cast<int>(i) == keep) {
-            if (Overlay* o = FindOverlay(g_monitors[i].device)) CloseOverlay(o);
-            continue;
-        }
-        ShowOverlay(g_monitors[i], MODE_BLANK, true);  // skips screens that are off
-    }
-    g_graceUntil = Now() + graceMs;
-    GetCursorPos(&g_anchor);
-    g_pendingPowerOff = false;  // never power every monitor down: one screen stays open
-    UpdateState();
-}
-
-// Turns one screen off with its own off method. Not a session: input doesn't wake it.
+// Turns one screen off with its own off method. Input doesn't wake it; use On.
 static void TurnOffMonitor(size_t index) {
     if (index >= g_monitors.size() || g_monitors[index].detached) return;
     const MonitorInfo m = g_monitors[index];
@@ -2023,53 +1837,23 @@ static void TurnOffMonitor(size_t index) {
         Log(L"off: cut failed, falling back to Auto");
         method = OFF_AUTO;
     }
-    ShowOverlay(m, MODE_BLANK, false, true, method);
+    ShowOverlay(m, MODE_BLANK, true, method);
     Sweep();
     UpdateState();
 }
 
 
-static void WakeAll(bool byUser) {
-    bool hadSession = SessionActive();
+static void WakeAll() {
     ReattachMonitors();
     for (auto* o : g_overlays) CloseOverlay(o);
-    RemoveHooks();  // before the nudge below, so it can't count as input
-    PowerMonitorsOn();
-    g_lastWake = Now();
-    g_pendingPowerOff = false;
     Sweep();
     UpdateState();
-    if (byUser && hadSession && g_s.lockOnWake) LockWorkStation();
-}
-
-// Called from the input hooks: ends only the "blank all" session.
-static void WakeSession() {
-    if (!SessionActive()) return;
-    ReattachMonitors();
-    for (auto* o : g_overlays)
-        if (!o->closing && o->wakeOnInput) CloseOverlay(o);
-    g_monitorsPoweredOff = false;  // woken by real input, Windows turns them on itself
-    g_lastWake = Now();
-    g_pendingPowerOff = false;
-    Sweep();
-    UpdateState();
-    if (g_s.lockOnWake) LockWorkStation();
-}
-
-static void ToggleBlankAll(ULONGLONG graceMs) {
-    RefreshMonitors();
-    bool anyBlank = false;
-    for (const auto& m : g_monitors)
-        if (IsActive(FindOverlay(m.device), MODE_BLANK)) anyBlank = true;
-    // One screen always stays open, so "everything blanked" means all but one.
-    if (SessionActive() || (anyBlank && OpenScreens() <= 1)) WakeAll(true);
-    else BlankAll(graceMs);
 }
 
 static void ToggleBlankOthers() {
     RefreshMonitors();
     if (g_monitors.size() < 2) {
-        Balloon(kAppName, L"Only one screen is connected. Use Blank all screens instead.");
+        Balloon(kAppName, L"Only one screen is connected, and one screen always has to stay open.");
         return;
     }
     int cur = CursorMonitorIndex();
@@ -2079,14 +1863,14 @@ static void ToggleBlankOthers() {
         if ((static_cast<int>(i) == cur) == blanked) already = false;
     }
     if (already) {
-        WakeAll(true);
+        WakeAll();
         return;
     }
     for (size_t i = 0; i < g_monitors.size(); ++i) {
         if (static_cast<int>(i) == cur) {
             if (Overlay* o = FindOverlay(g_monitors[i].device)) CloseOverlay(o);
         } else {
-            ShowOverlay(g_monitors[i], MODE_BLANK, false);
+            ShowOverlay(g_monitors[i], MODE_BLANK);
         }
     }
     Sweep();
@@ -2101,7 +1885,7 @@ static void ToggleMonitor(int index, int mode) {
     if (IsActive(o, mode)) CloseOverlay(o);
     else {
         if (RefuseLastOpenScreen(index)) return;
-        ShowOverlay(m, mode, false);
+        ShowOverlay(m, mode);
     }
     Sweep();
     UpdateState();
@@ -2145,7 +1929,7 @@ static void SetMonitorMode(int index, int mode) {
         on.power = true;  // also wake it from standby, whoever put it there
         DdcQueue(m.device, false, on);
     } else if (!IsActive(o, mode) || (o->sleep && mode == MODE_BLANK)) {
-        ShowOverlay(m, mode, false);
+        ShowOverlay(m, mode);
     }
     Sweep();
     UpdateState();
@@ -2153,36 +1937,11 @@ static void SetMonitorMode(int index, int mode) {
 
 // Wakes everything screenBlank did and also asks every screen to leave standby.
 static void PowerOnAll() {
-    WakeAll(true);
+    WakeAll();
     RefreshMonitors();
     DdcOptions on;
     on.power = true;
     for (const auto& m : g_monitors) DdcQueue(m.device, false, on);
-}
-
-static void ToggleDimAll() {
-    RefreshMonitors();
-    const int keep = KeeperIndex();
-    if (keep < 0 || ConnectedScreens() < 2) {
-        Log(L"refused: dim all with a single screen");
-        Balloon(kAppName, L"Only one screen is connected, and one screen always has to stay open.");
-        return;
-    }
-    bool anyDim = false;
-    for (const auto& m : g_monitors)
-        if (IsActive(FindOverlay(m.device), MODE_DIM)) anyDim = true;
-    // One screen always stays open, so "everything dimmed" means all but one.
-    const bool undim = anyDim && OpenScreens() <= 1;
-    for (size_t i = 0; i < g_monitors.size(); ++i) {
-        const auto& m = g_monitors[i];
-        if (m.detached) continue;
-        Overlay* o = FindOverlay(m.device);
-        if (static_cast<int>(i) == keep) { if (o && !undim) CloseOverlay(o); continue; }
-        if (undim) { if (IsActive(o, MODE_DIM)) CloseOverlay(o); }
-        else ShowOverlay(m, MODE_DIM, false);
-    }
-    Sweep();
-    UpdateState();
 }
 
 static void OnDisplayChanged() {
@@ -2196,25 +1955,8 @@ static void OnDisplayChanged() {
             ShowWindow(o->hwnd, SW_HIDE);  // monitor gone (or asleep); keep the record for when it returns
         }
     }
-    // A screen plugged in during "blank all" gets blanked too.
-    if (SessionActive())
-        for (const auto& m : g_monitors)
-            if (!m.detached && !FindOverlay(m.device))
-                ShowOverlay(m, MODE_BLANK, true);
     EnsureOneOpen();
     UpdateState();
-}
-
-static bool SomethingWantsDisplay() {
-    QUERY_USER_NOTIFICATION_STATE q;
-    if (SUCCEEDED(SHQueryUserNotificationState(&q)) &&
-        (q == QUNS_BUSY || q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_PRESENTATION_MODE))
-        return true;
-    EXECUTION_STATE es = 0;
-    if (CallNtPowerInformation(SystemExecutionState, nullptr, 0, &es, sizeof(es)) == 0 &&
-        (es & ES_DISPLAY_REQUIRED))
-        return true;  // e.g. a video player keeping the display on
-    return false;
 }
 
 static void ApplySettings();
@@ -2228,24 +1970,13 @@ static void CheckIniChanged() {
     Balloon(kAppName, L"Settings reloaded.");
 }
 
-static void IdleTick() {
-    CheckIniChanged();
-    if (g_s.idleMinutes <= 0 || SessionActive()) return;
-    LASTINPUTINFO li{sizeof(li)};
-    if (!GetLastInputInfo(&li)) return;
-    ULONGLONG idle = GetTickCount() - li.dwTime;
-    // Wake input may have been swallowed and never counted, so measure from the wake too.
-    idle = std::min(idle, Now() - g_lastWake);
-    if (idle < static_cast<ULONGLONG>(g_s.idleMinutes) * 60000ULL) return;
-    if (g_s.idleRespectBusy && SomethingWantsDisplay()) return;
-    BlankAll(300, true);
-}
+static void PollTick() { CheckIniChanged(); }
 
 static void RegisterHotkeys(bool report) {
-    for (int id = HK_BLANK; id <= HK_DIM; ++id) UnregisterHotKey(g_main, id);
+    for (int id = HK_OTHERS; id <= HK_CURSOR; ++id) UnregisterHotKey(g_main, id);
     if (g_hSettings) return;  // re-registered when the Settings window closes
     struct { int id; const Hotkey* hk; } list[] = {
-        {HK_BLANK, &g_s.hkBlank}, {HK_OTHERS, &g_s.hkOthers}, {HK_CURSOR, &g_s.hkCursor}, {HK_DIM, &g_s.hkDim}};
+        {HK_OTHERS, &g_s.hkOthers}, {HK_CURSOR, &g_s.hkCursor}};
     std::wstring failed;
     for (const auto& e : list) {
         if (!e.hk->vk) continue;
@@ -2280,13 +2011,11 @@ static void ShowAbout() {
     std::wstring text = std::wstring(kAppName) + L" " + kVersion +
         L"\n\nMakes screens look switched off, even when a monitor can't sleep.\n\n"
         L"Hotkeys\n"
-        L"  " + hk(g_s.hkBlank) + L"\tBlank / wake all screens\n"
         L"  " + hk(g_s.hkOthers) + L"\tBlank all screens except the mouse's\n"
         L"  " + hk(g_s.hkCursor) + L"\tBlank / wake the mouse's screen\n"
-        L"  " + hk(g_s.hkDim) + L"\tDim / undim all screens\n"
         L"\n"
-        L"Double-click a screen blanked on its own to wake it.\n"
-        L"Ctrl+Alt+Del always works, whatever the wake mode.\n\n"
+        L"One screen always stays open: the last open screen can't be blanked, dimmed or turned off.\n"
+        L"Double-click a blanked screen to wake it.\n\n"
         L"Settings file:\n" + g_ini;
     MessageBoxW(nullptr, text.c_str(), kAppName, MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
 }
@@ -2305,7 +2034,6 @@ static void ExitApp() {
         Sleep(1500);  // no timers after this point; put windows back now
         RestoreWindows();
     }
-    RemoveHooks();
     SetThreadExecutionState(ES_CONTINUOUS);
     RegDeleteTreeW(HKEY_CURRENT_USER, kStateKey);  // the menu DLL then stops graying anything
     TrayRemove();
@@ -2317,7 +2045,6 @@ static void ExitApp() {
 // ---------------------------------------------------------------------------
 
 static const wchar_t kMapClass[] = L"screenBlank.Map";
-static const ULONGLONG kGuiGraceMs = 2000;  // hands off the mouse after clicking a button
 
 enum ScreenState : int { ST_ON = 0, ST_DIM = 1, ST_BLANK = 2, ST_OFF = 3 };
 
@@ -2586,8 +2313,6 @@ static void RefreshScreensWindow() {
     EnableWindow(GetDlgItem(g_hScreens, IDC_SEL_BLANK), st >= 0 && st != ST_BLANK && !lastOpen);
     EnableWindow(GetDlgItem(g_hScreens, IDC_SEL_OFF), st >= 0 && st != ST_OFF && !lastOpen);
     EnableWindow(GetDlgItem(g_hScreens, IDC_ALL_WAKE), dim + blank + off > 0);
-    EnableWindow(GetDlgItem(g_hScreens, IDC_ALL_BLANK), SessionActive() || ConnectedScreens() > 1);
-    EnableWindow(GetDlgItem(g_hScreens, IDC_ALL_DIM), ConnectedScreens() > 1);
 
     if (!g_monitors.empty()) {
         int method = OffMethodFor(g_monitors[static_cast<size_t>(g_selMon)].name);
@@ -2662,9 +2387,7 @@ static INT_PTR CALLBACK ScreensProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
         case IDC_IDENTIFY:  IdentifyMonitors(); break;
-        case IDC_ALL_BLANK: if (!SessionActive()) BlankAll(kGuiGraceMs); break;
-        case IDC_ALL_DIM:   ToggleDimAll(); break;
-        case IDC_ALL_WAKE:  WakeAll(true); break;
+        case IDC_ALL_WAKE:  WakeAll(); break;
         case IDC_OPEN_SETTINGS: ShowSettingsWindow(); break;
         case IDCANCEL:      DestroyWindow(h); break;
         }
@@ -2720,11 +2443,9 @@ static Hotkey FromHotkeyWord(WORD w) {
 }
 
 struct HotkeyBinding { int ctrl; Hotkey Settings::*field; const wchar_t* name; };
-static const HotkeyBinding kHotkeyBindings[4] = {
-    {IDC_HK_BLANK, &Settings::hkBlank, L"Blank / wake all"},
+static const HotkeyBinding kHotkeyBindings[2] = {
     {IDC_HK_OTHERS, &Settings::hkOthers, L"Blank all but this one"},
     {IDC_HK_CURSOR, &Settings::hkCursor, L"Blank this screen"},
-    {IDC_HK_DIM, &Settings::hkDim, L"Dim all"},
 };
 
 static void SetCheck(HWND h, int id, bool on) { CheckDlgButton(h, id, on ? BST_CHECKED : BST_UNCHECKED); }
@@ -2734,7 +2455,7 @@ static bool g_settingsLoading;  // filling the controls; their change notificati
 
 static void SettingsLoad(HWND h) {
     g_settingsLoading = true;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 2; ++i) {
         HWND c = GetDlgItem(h, kHotkeyBindings[i].ctrl);
         WORD w = ToHotkeyWord(g_s.*(kHotkeyBindings[i].field));
         g_hkShown[i] = w;
@@ -2742,35 +2463,10 @@ static void SettingsLoad(HWND h) {
         SendMessageW(c, HKM_SETRULES, HKCOMB_NONE | HKCOMB_S, MAKELPARAM(HOTKEYF_CONTROL | HOTKEYF_ALT, 0));
         SendMessageW(c, HKM_SETHOTKEY, w, 0);
     }
-    HWND wake = GetDlgItem(h, IDC_WAKE);
-    SendMessageW(wake, CB_RESETCONTENT, 0, 0);
-    SendMessageW(wake, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Any key, click or mouse move"));
-    SendMessageW(wake, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Keyboard only"));
-    SendMessageW(wake, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Hotkey only (blocks other input)"));
-    SendMessageW(wake, CB_SETCURSEL, g_s.wakeMode, 0);
-    SetDlgItemInt(h, IDC_THRESHOLD, static_cast<UINT>(g_s.mouseThreshold), FALSE);
-    SetCheck(h, IDC_SWALLOW, g_s.swallowWake);
-    SetCheck(h, IDC_INJECTED, g_s.ignoreInjected);
-    SetCheck(h, IDC_LOCK, g_s.lockOnWake);
-
-    HWND idle = GetDlgItem(h, IDC_IDLE);
-    SendMessageW(idle, CB_RESETCONTENT, 0, 0);
-    bool found = false;
-    auto addIdle = [&](int v) {
-        std::wstring label = v == 0 ? L"Never" : std::to_wstring(v) + (v == 1 ? L" minute" : L" minutes");
-        LRESULT idx = SendMessageW(idle, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
-        SendMessageW(idle, CB_SETITEMDATA, idx, v);
-        if (v == g_s.idleMinutes) { SendMessageW(idle, CB_SETCURSEL, idx, 0); found = true; }
-    };
-    for (int v : kIdleMinutes) addIdle(v);
-    if (!found) addIdle(g_s.idleMinutes);  // custom value from settings.ini
-    SetCheck(h, IDC_RESPECT, g_s.idleRespectBusy);
-
     SetCheck(h, IDC_FADE, g_s.fade);
     SetCheck(h, IDC_HIDECURSOR, g_s.hideCursor);
     SetCheck(h, IDC_CLOCK, g_s.showClock);
     SetCheck(h, IDC_AWAKE, g_s.keepAwake);
-    SetCheck(h, IDC_POWEROFF, g_s.powerOff);
     SetCheck(h, IDC_DDC, g_s.ddc);
     SetCheck(h, IDC_AUTOSTART, AutostartEnabled());
     SetCheck(h, IDC_EXPLORER_MENU, ExplorerMenuInstalled());
@@ -2780,14 +2476,14 @@ static void SettingsLoad(HWND h) {
 
 static bool SettingsSave(HWND h) {
     Settings s = g_s;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 2; ++i) {
         WORD w = static_cast<WORD>(SendDlgItemMessageW(h, kHotkeyBindings[i].ctrl, HKM_GETHOTKEY, 0, 0));
         // Unchanged boxes keep the exact hotkey from settings.ini (the control can't show Win+).
         if (w != g_hkShown[i]) s.*(kHotkeyBindings[i].field) = FromHotkeyWord(w);
     }
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 2; ++i) {
         const Hotkey& a = s.*(kHotkeyBindings[i].field);
-        for (int j = i + 1; j < 4 && a.vk; ++j) {
+        for (int j = i + 1; j < 2 && a.vk; ++j) {
             const Hotkey& b = s.*(kHotkeyBindings[j].field);
             if (a.vk == b.vk && a.mods == b.mods) {
                 std::wstring msg = std::wstring(L"\"") + kHotkeyBindings[i].name + L"\" and \"" +
@@ -2797,26 +2493,10 @@ static bool SettingsSave(HWND h) {
             }
         }
     }
-    s.wakeMode = static_cast<int>(SendDlgItemMessageW(h, IDC_WAKE, CB_GETCURSEL, 0, 0));
-    if (s.wakeMode < WAKE_ANY || s.wakeMode > WAKE_HOTKEY) s.wakeMode = WAKE_ANY;
-    if (s.wakeMode == WAKE_HOTKEY && !s.hkBlank.vk) {
-        MessageBoxW(h, L"\"Hotkey only\" wake needs a Blank / wake all hotkey.", kAppName, MB_OK | MB_ICONWARNING);
-        return false;
-    }
-    BOOL ok = FALSE;
-    UINT t = GetDlgItemInt(h, IDC_THRESHOLD, &ok, FALSE);
-    if (ok) s.mouseThreshold = std::clamp(static_cast<int>(t), 1, 2000);
-    s.swallowWake = GetCheck(h, IDC_SWALLOW);
-    s.ignoreInjected = GetCheck(h, IDC_INJECTED);
-    s.lockOnWake = GetCheck(h, IDC_LOCK);
-    LRESULT idleSel = SendDlgItemMessageW(h, IDC_IDLE, CB_GETCURSEL, 0, 0);
-    if (idleSel != CB_ERR) s.idleMinutes = static_cast<int>(SendDlgItemMessageW(h, IDC_IDLE, CB_GETITEMDATA, idleSel, 0));
-    s.idleRespectBusy = GetCheck(h, IDC_RESPECT);
     s.fade = GetCheck(h, IDC_FADE);
     s.hideCursor = GetCheck(h, IDC_HIDECURSOR);
     s.showClock = GetCheck(h, IDC_CLOCK);
     s.keepAwake = GetCheck(h, IDC_AWAKE);
-    s.powerOff = GetCheck(h, IDC_POWEROFF);
     s.ddc = GetCheck(h, IDC_DDC);
 
     g_s = s;
@@ -2877,18 +2557,15 @@ static void ShowSettingsWindow() {
 static const wchar_t kUsage[] =
     L"screenBlank [command]\n\n"
     L"  (none)          start in the tray\n"
-    L"  blank           blank all screens\n"
-    L"  wake            wake all screens\n"
-    L"  toggle          blank or wake all screens\n"
+    L"  wake            wake every screen\n"
     L"  others          blank all screens except the mouse's\n"
     L"  cursor          blank or wake the mouse's screen\n"
     L"  monitor N       blank or wake screen N\n"
-    L"  dim             dim or undim all screens\n"
     L"  dim-monitor N   dim or undim screen N\n"
     L"  off-monitor N   turn screen N off with its off method\n"
     L"  on-monitor N    turn screen N back on\n"
     L"  off-cursor      turn the mouse's screen off\n"
-    L"  on-all          wake everything and power every screen on\n"
+    L"  on-all          wake every screen and power it on\n"
     L"  install-menu    add the Explorer right-click menu\n"
     L"  uninstall-menu  remove it\n"
     L"  identify        show each screen's number\n"
@@ -2907,16 +2584,12 @@ static void RunCommand(const std::wstring& raw) {
         verb = cmd.substr(0, sp);
         arg = Trim(cmd.substr(sp + 1));
     }
-    const ULONGLONG cliGrace = std::max<ULONGLONG>(g_s.graceMs, 1500);
     if (verb.empty()) return;
     Log(L"command: " + cmd);
-    if (verb == L"blank" || verb == L"off") { if (!SessionActive()) BlankAll(cliGrace); }
-    else if (verb == L"wake" || verb == L"on") WakeAll(true);
-    else if (verb == L"toggle") ToggleBlankAll(cliGrace);
+    if (verb == L"wake" || verb == L"on") WakeAll();
     else if (verb == L"others" || verb == L"focus") ToggleBlankOthers();
     else if (verb == L"cursor") ToggleMonitor((RefreshMonitors(), CursorMonitorIndex()), MODE_BLANK);
     else if (verb == L"monitor") ToggleMonitor(_wtoi(arg.c_str()) - 1, MODE_BLANK);
-    else if (verb == L"dim") ToggleDimAll();
     else if (verb == L"dim-monitor") ToggleMonitor(_wtoi(arg.c_str()) - 1, MODE_DIM);
     else if (verb == L"off-monitor") SetMonitorMode(_wtoi(arg.c_str()) - 1, kModeOff);
     else if (verb == L"off-cursor") SetMonitorMode((RefreshMonitors(), CursorMonitorIndex()), kModeOff);
@@ -2954,13 +2627,10 @@ static void ShowTrayMenu(POINT pt) {
     AddItem(menu, ID_SCREENS_WINDOW, L"Screens...");
     AddItem(menu, ID_SETTINGS_WINDOW, L"Settings...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AddItem(menu, ID_BLANK_ALL, WithHotkey(SessionActive() ? L"Wake all screens" : L"Blank all screens", g_s.hkBlank),
-            false, SessionActive() || ConnectedScreens() > 1);
     AddItem(menu, ID_BLANK_OTHERS, WithHotkey(L"Blank all except this screen", g_s.hkOthers), false,
             g_monitors.size() > 1);
     AddItem(menu, ID_BLANK_CURSOR, WithHotkey(L"Blank this screen", g_s.hkCursor), false,
             !IsLastOpenScreen(CursorMonitorIndex()));
-    AddItem(menu, ID_DIM_ALL, WithHotkey(L"Dim all screens", g_s.hkDim), false, ConnectedScreens() > 1);
     if (anything) AddItem(menu, ID_WAKE_ALL, L"Wake everything");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
@@ -2977,32 +2647,11 @@ static void ShowTrayMenu(POINT pt) {
     AddItem(menu, ID_IDENTIFY, L"Identify screens");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
-    HMENU wake = CreatePopupMenu();
-    AddItem(wake, ID_WAKE_ANY, L"Any key, click or mouse move", g_s.wakeMode == WAKE_ANY);
-    AddItem(wake, ID_WAKE_KEYBOARD, L"Keyboard only", g_s.wakeMode == WAKE_KEYBOARD);
-    AddItem(wake, ID_WAKE_HOTKEY, WithHotkey(L"Hotkey only (blocks other input)", g_s.hkBlank),
-            g_s.wakeMode == WAKE_HOTKEY, g_s.hkBlank.vk != 0);
-    AppendMenuW(wake, MF_SEPARATOR, 0, nullptr);
-    AddItem(wake, ID_OPT_SWALLOW, L"Don't pass the wake key/click to apps", g_s.swallowWake);
-    AddItem(wake, ID_OPT_INJECTED, L"Ignore mouse jigglers / synthetic input", g_s.ignoreInjected);
-    AddItem(wake, ID_OPT_LOCK, L"Lock Windows on wake", g_s.lockOnWake);
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(wake), L"Wake on");
-
     HMENU dim = CreatePopupMenu();
     for (size_t i = 0; i < ARRAYSIZE(kDimLevels); ++i)
         AddItem(dim, ID_DIM_LEVEL_BASE + static_cast<UINT>(i), std::to_wstring(kDimLevels[i]) + L"% darker",
                 g_s.dimPercent == kDimLevels[i]);
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(dim), L"Dim strength");
-
-    HMENU idle = CreatePopupMenu();
-    for (size_t i = 0; i < ARRAYSIZE(kIdleMinutes); ++i) {
-        int v = kIdleMinutes[i];
-        std::wstring label = v == 0 ? L"Off" : std::to_wstring(v) + (v == 1 ? L" minute" : L" minutes");
-        AddItem(idle, ID_IDLE_BASE + static_cast<UINT>(i), label, g_s.idleMinutes == v);
-    }
-    AppendMenuW(idle, MF_SEPARATOR, 0, nullptr);
-    AddItem(idle, ID_OPT_RESPECT, L"Not while video or fullscreen apps run", g_s.idleRespectBusy);
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(idle), L"Auto-blank when idle");
 
     HMENU opts = CreatePopupMenu();
     AddItem(opts, ID_OPT_FADE, L"Fade in and out", g_s.fade);
@@ -3010,7 +2659,6 @@ static void ShowTrayMenu(POINT pt) {
     AddItem(opts, ID_OPT_CLOCK, L"Show faint moving clock", g_s.showClock);
     AddItem(opts, ID_OPT_AWAKE, L"Keep PC awake while blanked", g_s.keepAwake);
     AppendMenuW(opts, MF_SEPARATOR, 0, nullptr);
-    AddItem(opts, ID_OPT_POWEROFF, L"Also power monitors off (Blank all)", g_s.powerOff);
     AddItem(opts, ID_OPT_DDC, L"DDC/CI standby per monitor (experimental)", g_s.ddc);
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(opts), L"Options");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -3037,7 +2685,6 @@ static void ToggleOpt(bool& opt) {
 }
 
 static void OnCommand(UINT id) {
-    const ULONGLONG menuGrace = std::max<ULONGLONG>(g_s.graceMs, 1500);
     if (id >= ID_MON_BLANK_BASE && id < ID_MON_BLANK_BASE + 100) { ToggleMonitor(id - ID_MON_BLANK_BASE, MODE_BLANK); return; }
     if (id >= ID_MON_DIM_BASE && id < ID_MON_DIM_BASE + 100) { ToggleMonitor(id - ID_MON_DIM_BASE, MODE_DIM); return; }
     if (id >= ID_DIM_LEVEL_BASE && id < ID_DIM_LEVEL_BASE + ARRAYSIZE(kDimLevels)) {
@@ -3046,35 +2693,15 @@ static void OnCommand(UINT id) {
         ApplySettings();
         return;
     }
-    if (id >= ID_IDLE_BASE && id < ID_IDLE_BASE + ARRAYSIZE(kIdleMinutes)) {
-        g_s.idleMinutes = kIdleMinutes[id - ID_IDLE_BASE];
-        SaveSettings();
-        return;
-    }
     switch (id) {
-    case ID_BLANK_ALL:     ToggleBlankAll(menuGrace); break;
     case ID_BLANK_OTHERS:  ToggleBlankOthers(); break;
     case ID_BLANK_CURSOR:  RefreshMonitors(); ToggleMonitor(CursorMonitorIndex(), MODE_BLANK); break;
-    case ID_DIM_ALL:       ToggleDimAll(); break;
-    case ID_WAKE_ALL:      WakeAll(true); break;
+    case ID_WAKE_ALL:      WakeAll(); break;
     case ID_IDENTIFY:      IdentifyMonitors(); break;
-    case ID_WAKE_ANY:      g_s.wakeMode = WAKE_ANY; SaveSettings(); break;
-    case ID_WAKE_KEYBOARD: g_s.wakeMode = WAKE_KEYBOARD; SaveSettings(); break;
-    case ID_WAKE_HOTKEY:
-        g_s.wakeMode = WAKE_HOTKEY;
-        SaveSettings();
-        Balloon(L"Hotkey-only wake", L"While all screens are blanked, keys and clicks are blocked. Only " +
-                FormatHotkey(g_s.hkBlank) + L" wakes them (Ctrl+Alt+Del always works).");
-        break;
-    case ID_OPT_SWALLOW:   ToggleOpt(g_s.swallowWake); break;
-    case ID_OPT_INJECTED:  ToggleOpt(g_s.ignoreInjected); break;
-    case ID_OPT_LOCK:      ToggleOpt(g_s.lockOnWake); break;
-    case ID_OPT_RESPECT:   ToggleOpt(g_s.idleRespectBusy); break;
     case ID_OPT_FADE:      ToggleOpt(g_s.fade); break;
     case ID_OPT_CURSOR:    ToggleOpt(g_s.hideCursor); break;
     case ID_OPT_CLOCK:     ToggleOpt(g_s.showClock); break;
     case ID_OPT_AWAKE:     ToggleOpt(g_s.keepAwake); break;
-    case ID_OPT_POWEROFF:  ToggleOpt(g_s.powerOff); break;
     case ID_OPT_DDC:
         ToggleOpt(g_s.ddc);
         if (g_s.ddc)
@@ -3115,17 +2742,10 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_HOTKEY:
-        // The key that just woke a session can complete a hotkey chord; don't re-blank on it.
-        if (Now() - g_lastWake < 800) return 0;
         switch (static_cast<int>(wp)) {
-        case HK_BLANK:  ToggleBlankAll(static_cast<ULONGLONG>(g_s.graceMs)); break;
         case HK_OTHERS: ToggleBlankOthers(); break;
         case HK_CURSOR: RefreshMonitors(); ToggleMonitor(CursorMonitorIndex(), MODE_BLANK); break;
-        case HK_DIM:    ToggleDimAll(); break;
         }
-        return 0;
-    case WM_APP_WAKE:
-        WakeSession();
         return 0;
     case WM_APP_CLOSE_OVERLAY: {
         auto* target = reinterpret_cast<Overlay*>(lp);
@@ -3158,7 +2778,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         switch (wp) {
         case TIMER_ANIM:    AnimTick(); break;
         case TIMER_TOPMOST: ReassertTopmost(); break;
-        case TIMER_IDLE:    IdleTick(); break;
+        case TIMER_POLL:    PollTick(); break;
         case TIMER_CLOCK:
             for (auto* o : g_overlays) {
                 o->clockPos = {-1, -1};
@@ -3263,14 +2883,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     EnableDpiAwareness();
     std::srand(static_cast<unsigned>(GetTickCount()));
     InitIniPath();
+    RemoveObsoleteIniKeys();
     LoadSettings();
     {
         size_t slash = g_ini.find_last_of(L"\\/");
         g_logPath = (slash == std::wstring::npos ? std::wstring(L".") : g_ini.substr(0, slash)) + L"\\screenBlank.log";
     }
     Log(L"start " + ExePath());
-    g_lastWake = Now();
-
     g_appIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
     if (!g_appIcon) g_appIcon = LoadIconW(nullptr, IDI_APPLICATION);
 
@@ -3325,7 +2944,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     TrayAdd();
     RegisterHotkeys(true);
     UpdateState();
-    SetTimer(g_main, TIMER_IDLE, 5000, nullptr);
+    SetTimer(g_main, TIMER_POLL, 5000, nullptr);
 
     if (!verb.empty()) {
         g_pendingCmd = cmd;

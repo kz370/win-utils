@@ -26,10 +26,8 @@ BEGIN
     LTEXT           "Dim", -1, 6, 143, 18, 9
     CONTROL         "", IDC_DIM_SLIDER, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | TBS_BOTH | WS_TABSTOP, 24, 139, 244, 15
     LTEXT           "60%", IDC_DIM_VALUE, 270, 143, 24, 9
-    PUSHBUTTON      "Blank all", IDC_ALL_BLANK, 6, 158, 70, 15
-    PUSHBUTTON      "Dim all", IDC_ALL_DIM, 78, 158, 70, 15
-    PUSHBUTTON      "Wake all", IDC_ALL_WAKE, 150, 158, 70, 15
-    PUSHBUTTON      "Identify", IDC_IDENTIFY, 222, 158, 72, 15
+    PUSHBUTTON      "Wake all", IDC_ALL_WAKE, 6, 158, 70, 15
+    PUSHBUTTON      "Identify", IDC_IDENTIFY, 78, 158, 72, 15
     LTEXT           "", IDC_STATUS, 6, 181, 222, 9, SS_ENDELLIPSIS
     PUSHBUTTON      "Settings...", IDC_OPEN_SETTINGS, 234, 178, 60, 14
 END
@@ -37,53 +35,34 @@ END
 // ---------------------------------------------------------------------------
 // Settings window
 // ---------------------------------------------------------------------------
-IDD_SETTINGS DIALOGEX 0, 0, 400, 300
+IDD_SETTINGS DIALOGEX 0, 0, 400, 176
 STYLE DS_SHELLFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
 EXSTYLE WS_EX_APPWINDOW
 CAPTION "screenBlank - Settings"
 FONT 9, "Segoe UI", 400, 0, 0x1
 BEGIN
-    GROUPBOX        "Hotkeys", -1, 7, 7, 190, 112
-    LTEXT           "Blank / wake all", -1, 14, 24, 80, 9
-    CONTROL         "", IDC_HK_BLANK, "msctls_hotkey32", WS_BORDER | WS_TABSTOP, 96, 22, 94, 13
-    LTEXT           "Blank all but this one", -1, 14, 44, 80, 9
-    CONTROL         "", IDC_HK_OTHERS, "msctls_hotkey32", WS_BORDER | WS_TABSTOP, 96, 42, 94, 13
-    LTEXT           "Blank this screen", -1, 14, 64, 80, 9
-    CONTROL         "", IDC_HK_CURSOR, "msctls_hotkey32", WS_BORDER | WS_TABSTOP, 96, 62, 94, 13
-    LTEXT           "Dim all", -1, 14, 84, 80, 9
-    CONTROL         "", IDC_HK_DIM, "msctls_hotkey32", WS_BORDER | WS_TABSTOP, 96, 82, 94, 13
-    LTEXT           "Click a box and press keys. Backspace clears it.", -1, 14, 104, 176, 9
+    GROUPBOX        "Hotkeys", -1, 7, 7, 190, 70
+    LTEXT           "Blank all but this one", -1, 14, 24, 80, 9
+    CONTROL         "", IDC_HK_OTHERS, "msctls_hotkey32", WS_BORDER | WS_TABSTOP, 96, 22, 94, 13
+    LTEXT           "Blank this screen", -1, 14, 44, 80, 9
+    CONTROL         "", IDC_HK_CURSOR, "msctls_hotkey32", WS_BORDER | WS_TABSTOP, 96, 42, 94, 13
+    LTEXT           "Click a box and press keys. Backspace clears it.", -1, 14, 62, 176, 9
 
-    GROUPBOX        "Waking", -1, 203, 7, 190, 112
-    LTEXT           "Wake on", -1, 210, 22, 46, 9
-    COMBOBOX        IDC_WAKE, 258, 20, 128, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    LTEXT           "Mouse must move (px)", -1, 210, 40, 84, 9
-    EDITTEXT        IDC_THRESHOLD, 296, 38, 40, 13, ES_NUMBER | ES_AUTOHSCROLL
-    AUTOCHECKBOX    "Don't pass the wake key or click to apps", IDC_SWALLOW, 210, 58, 176, 10
-    AUTOCHECKBOX    "Ignore mouse jigglers / synthetic input", IDC_INJECTED, 210, 72, 176, 10
-    AUTOCHECKBOX    "Lock Windows on wake", IDC_LOCK, 210, 86, 176, 10
+    GROUPBOX        "Look", -1, 203, 7, 190, 70
+    AUTOCHECKBOX    "Fade in and out", IDC_FADE, 210, 22, 176, 10
+    AUTOCHECKBOX    "Hide mouse cursor on blank screens", IDC_HIDECURSOR, 210, 38, 176, 10
+    AUTOCHECKBOX    "Faint moving clock (burn-in safe)", IDC_CLOCK, 210, 54, 176, 10
 
-    GROUPBOX        "Auto-blank", -1, 7, 125, 190, 52
-    LTEXT           "When idle for", -1, 14, 140, 60, 9
-    COMBOBOX        IDC_IDLE, 76, 138, 114, 120, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    AUTOCHECKBOX    "Not while video or fullscreen apps run", IDC_RESPECT, 14, 158, 176, 10
+    GROUPBOX        "Power", -1, 7, 83, 386, 42
+    AUTOCHECKBOX    "Keep the PC awake while a screen is blanked", IDC_AWAKE, 14, 96, 372, 10
+    AUTOCHECKBOX    "Put blanked monitors in standby over DDC/CI (only screens that support it)", IDC_DDC, 14, 110, 372, 10
 
-    GROUPBOX        "Look", -1, 203, 125, 190, 52
-    AUTOCHECKBOX    "Fade in and out", IDC_FADE, 210, 137, 176, 10
-    AUTOCHECKBOX    "Hide mouse cursor on blank screens", IDC_HIDECURSOR, 210, 149, 176, 10
-    AUTOCHECKBOX    "Faint moving clock (burn-in safe)", IDC_CLOCK, 210, 161, 176, 10
-
-    GROUPBOX        "Power", -1, 7, 183, 386, 53
-    AUTOCHECKBOX    "Keep the PC awake while screens are blanked", IDC_AWAKE, 14, 196, 372, 10
-    AUTOCHECKBOX    "Blank all also asks Windows to turn monitors off", IDC_POWEROFF, 14, 209, 372, 10
-    AUTOCHECKBOX    "Put blanked monitors in standby over DDC/CI (only screens that support it)", IDC_DDC, 14, 222, 372, 10
-
-    AUTOCHECKBOX    "Start with Windows", IDC_AUTOSTART, 7, 259, 130, 10
-    AUTOCHECKBOX    "Explorer right-click menu", IDC_EXPLORER_MENU, 7, 272, 130, 10
-    PUSHBUTTON      "Open settings.ini", IDC_OPEN_INI, 150, 279, 70, 14
-    DEFPUSHBUTTON   "OK", IDOK, 233, 279, 50, 14
-    PUSHBUTTON      "Cancel", IDCANCEL, 288, 279, 50, 14
-    PUSHBUTTON      "Apply", IDC_APPLY, 343, 279, 50, 14
+    AUTOCHECKBOX    "Start with Windows", IDC_AUTOSTART, 7, 133, 130, 10
+    AUTOCHECKBOX    "Explorer right-click menu", IDC_EXPLORER_MENU, 7, 146, 130, 10
+    PUSHBUTTON      "Open settings.ini", IDC_OPEN_INI, 150, 155, 70, 14
+    DEFPUSHBUTTON   "OK", IDOK, 233, 155, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 288, 155, 50, 14
+    PUSHBUTTON      "Apply", IDC_APPLY, 343, 155, 50, 14
 END
 
 VS_VERSION_INFO VERSIONINFO

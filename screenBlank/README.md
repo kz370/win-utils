@@ -39,7 +39,7 @@ or **Off (signal cut)**.
 | **On / Dim / Blank / Off** | Change the selected screen |
 | **Off by** dropdown | Choose how *this* screen turns off (remembered per screen) |
 | **Dim** slider | How dark Dim is (live) |
-| **Blank all / Dim all / Wake all** | All screens at once |
+| **Wake all** | Bring every blanked, dimmed or off screen back |
 | **Identify** | Shows each screen's number and name on the screen itself |
 
 The right-click menu also has **Power on (wake it from standby)**, which wakes a
@@ -58,6 +58,12 @@ timeout.
 
 On an LCD, Blank and Dim can't turn the backlight off, so a black screen still
 glows faintly in a dark room. For fully dark, use **Off**.
+
+**One screen always stays open.** There is no "Blank all", "Dim all" or "Off for
+everything": the last screen that is still on can't be blanked, dimmed or turned
+off. Its **Dim**, **Blank** and **Off** buttons and menu entries are grayed out
+(everywhere: Screens window, tray menu, Explorer menu), and a command-line or
+hotkey attempt is refused with a tray message. Turn another screen on first.
 
 ### Off by: how a screen turns off
 
@@ -88,9 +94,9 @@ screen's name.
 ### Tray icon
 
 - **Left-click**: open the Screens window.
-- **Right-click**: Blank all, Blank all except this screen, Blank this screen,
-  Dim all, per-screen Blank and Dim, Identify, Wake on, Dim strength,
-  Auto-blank when idle, Options, Start with Windows, Settings, Exit.
+- **Right-click**: Screens, Settings, Blank all except this screen, Blank this
+  screen, Wake everything, per-screen Blank and Dim, Identify, Dim strength,
+  Options, Start with Windows, Settings file, About, Exit.
 
 ### Explorer right-click menu
 
@@ -104,10 +110,9 @@ right-clicked on.
 - Turn all screens on
 - Screens..., Settings...
 
-One screen always stays open, so there is no "Blank all" or "Dim all" here. When
-only one screen is left open, **Blank this screen** and **Turn this screen off**
-are grayed out on that screen, and **Blank all except this screen** is grayed
-out when only one screen is connected.
+When only one screen is left open, **Blank this screen** and **Turn this screen
+off** are grayed out on that screen, and **Blank all except this screen** is
+grayed out when only one screen is connected.
 
 The graying comes from `screenBlankMenu.dll`, which has to sit next to
 `screenBlank.exe`. Without it, a plain menu without graying is installed
@@ -117,10 +122,8 @@ instead. Turn the menu on or off in **Settings → Explorer right-click menu**.
 
 | Default | Action |
 | --- | --- |
-| `Ctrl+Alt+B` | Blank all screens / wake them |
 | `Ctrl+Alt+O` | Blank every screen except the one the mouse is on |
 | `Ctrl+Alt+M` | Blank / wake the screen the mouse is on |
-| `Ctrl+Alt+D` | Dim / undim all screens |
 
 Change them in Settings. If another program already uses a hotkey, screenBlank
 tells you.
@@ -132,18 +135,15 @@ running screenBlank; if it isn't running, it starts first.
 
 ```
 screenBlank                  start in the tray (if already running: open the Screens window)
-screenBlank blank            blank all screens
-screenBlank wake             wake everything
-screenBlank toggle           blank or wake all screens
+screenBlank wake             wake every screen
 screenBlank others           blank all screens except the mouse's
 screenBlank cursor           blank or wake the mouse's screen
 screenBlank monitor N        blank or wake screen N
-screenBlank dim              dim or undim all screens
 screenBlank dim-monitor N    dim or undim screen N
 screenBlank off-monitor N    turn screen N off (using its Off by method)
 screenBlank on-monitor N     turn screen N back on
 screenBlank off-cursor       turn the mouse's screen off
-screenBlank on-all           wake everything and power every screen on
+screenBlank on-all           wake every screen and power it on
 screenBlank identify         show each screen's number
 screenBlank screens          open the Screens window
 screenBlank settings         open the Settings window
@@ -157,22 +157,11 @@ Screens are numbered left to right, the same as in the Screens window.
 
 ---
 
-## Waking up after Blank all
+## Waking a screen
 
-After **Blank all**, screens wake on input. Choose what counts in
-**Settings → Waking**:
-
-- **Any key, click or mouse move** (mouse must move a set distance, 30 px by
-  default, so a bumped desk doesn't count)
-- **Keyboard only**
-- **Hotkey only**: every other key and click is blocked until you press the
-  Blank all hotkey. `Ctrl+Alt+Del` always works.
-
-Input is ignored for about a second after blanking (longer when started from the
-tray or a button) so the click that started it doesn't wake it. The key that
-wakes the screens isn't passed on to the app underneath.
-
-Screens blanked one at a time don't wake on input; double-click them or press On.
+Blanked screens don't wake on keys or mouse movement. Double-click a blanked
+screen, press **On** for it, use **Wake all**, or press the hotkey again. Your
+screen is always open, so you can always reach the Screens window.
 
 ---
 
@@ -183,11 +172,9 @@ you change something.
 
 | Section | Options |
 | --- | --- |
-| Hotkeys | The four hotkeys above (Backspace clears one) |
-| Waking | Wake on, mouse distance, don't pass the wake key to apps, ignore mouse jigglers and other synthetic input, lock Windows on wake |
-| Auto-blank | Blank all screens after N idle minutes; skip it while a video or fullscreen app/presentation runs |
+| Hotkeys | The two hotkeys above (Backspace clears one) |
 | Look | Fade in and out, hide the mouse cursor on blank screens, faint moving clock on blank screens |
-| Power | Keep the PC awake while blanked, ask Windows to turn monitors off after Blank all, put blanked monitors in standby |
+| Power | Keep the PC awake while a screen is blanked, put blanked monitors in standby |
 | | Start with Windows, Explorer right-click menu |
 
 Everything is stored in `%APPDATA%\screenBlank\settings.ini`, with comments.
@@ -256,7 +243,8 @@ build.bat
 
 | File | What it is |
 | --- | --- |
-| `screenBlank.cpp` | The whole program |
+| `screenBlank.cpp` | The program |
+| `menuext.cpp` | `screenBlankMenu.dll`, the Explorer right-click menu (grays out entries) |
 | `screenBlank.rc`, `resource.h` | Screens and Settings windows, icon, version info |
 | `screenBlank.manifest` | Modern controls, sharp on high-DPI screens |
 | `screenBlank.ico`, `make-icon.ps1` | The icon and the script that draws it |
