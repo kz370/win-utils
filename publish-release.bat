@@ -29,6 +29,7 @@ if exist "restartAwkatSalat\RestartAwqat.exe" copy /y "restartAwkatSalat\Restart
 if exist "SetDefaultApps\SetDefaultApps.exe" copy /y "SetDefaultApps\SetDefaultApps.exe" "release-assets\" >nul
 if exist "SetDefaultApps\UserChoiceLatest.exe" copy /y "SetDefaultApps\UserChoiceLatest.exe" "release-assets\" >nul
 if exist "screenBlank\screenBlank.exe" copy /y "screenBlank\screenBlank.exe" "release-assets\" >nul
+if exist "screenBlank\screenBlankMenu.dll" copy /y "screenBlank\screenBlankMenu.dll" "release-assets\" >nul
 
 rem usbToggle build outputs (installer + portable zip)
 if exist "usbToggle\dist\*.exe" copy /y "usbToggle\dist\*.exe" "release-assets\" >nul

@@ -101,12 +101,17 @@ right-clicked on.
 - Blank this screen
 - Turn this screen off
 - Blank all except this screen
-- Blank all screens
-- Dim / undim all screens
 - Turn all screens on
 - Screens..., Settings...
 
-Turn it on or off in **Settings → Explorer right-click menu**.
+One screen always stays open, so there is no "Blank all" or "Dim all" here. When
+only one screen is left open, **Blank this screen** and **Turn this screen off**
+are grayed out on that screen, and **Blank all except this screen** is grayed
+out when only one screen is connected.
+
+The graying comes from `screenBlankMenu.dll`, which has to sit next to
+`screenBlank.exe`. Without it, a plain menu without graying is installed
+instead. Turn the menu on or off in **Settings → Explorer right-click menu**.
 
 ### Hotkeys
 

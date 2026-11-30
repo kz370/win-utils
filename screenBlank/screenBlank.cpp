@@ -610,40 +610,74 @@ static void SetAutostart(bool on) {
 // Explorer right-click menu (desktop and folder background)
 // ---------------------------------------------------------------------------
 //
-// A classic cascading menu under HKCU, no admin rights. On Windows 11 it shows under
-// "Show more options" (or Shift+right-click). "This screen" is the screen the mouse
-// is on, i.e. the one that was right-clicked.
+// Preferred: a shell context-menu handler (screenBlankMenu.dll next to the exe, registered
+// under HKCU, no admin rights). Explorer asks it every time the menu opens, so entries can
+// be grayed out when they would blank or turn off the last open screen. If the DLL is
+// missing, a plain static cascading menu is registered instead (it can't gray anything).
+// On Windows 11 the menu shows under "Show more options" (or Shift+right-click).
+// "This screen" is the screen the mouse is on, i.e. the one that was right-clicked.
+//
+// There is deliberately no "blank all" or "dim all" entry: one screen always stays open.
 
-static const wchar_t kMenuKey[] = L"Software\\Classes\\Directory\\Background\\shell\\screenBlank";
+static const wchar_t kMenuKey[]     = L"Software\\Classes\\Directory\\Background\\shell\\screenBlank";
+static const wchar_t kHandlerKey[]  = L"Software\\Classes\\Directory\\Background\\shellex\\ContextMenuHandlers\\screenBlank";
+static const wchar_t kMenuClsid[]   = L"{B6D3A1F2-5C7E-4E3A-9A41-7D2F0C8E5B19}";  // same as menuext.cpp
+static const wchar_t kClsidKey[]    = L"Software\\Classes\\CLSID\\{B6D3A1F2-5C7E-4E3A-9A41-7D2F0C8E5B19}";
+static const wchar_t kMenuDllName[] = L"screenBlankMenu.dll";
+static const wchar_t kStateKey[]    = L"Software\\screenBlank";  // screens published for the menu DLL
 
 struct MenuEntry { const wchar_t* key; const wchar_t* text; const wchar_t* args; bool separatorAfter; };
 static const MenuEntry kMenuEntries[] = {
     {L"01cursor", L"Blank this screen", L"cursor", false},
     {L"02off", L"Turn this screen off", L"off-cursor", false},
-    {L"03others", L"Blank all except this screen", L"others", false},
-    {L"04blank", L"Blank all screens", L"blank", false},
-    {L"05dim", L"Dim / undim all screens", L"dim", true},
+    {L"03others", L"Blank all except this screen", L"others", true},
     {L"06on", L"Turn all screens on", L"on-all", true},
     {L"07screens", L"Screens...", L"screens", false},
     {L"08settings", L"Settings...", L"settings", false},
 };
 
-static bool ExplorerMenuInstalled() {
+static bool RegKeyExists(const wchar_t* path) {
     HKEY k;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kMenuKey, 0, KEY_READ, &k) != ERROR_SUCCESS) return false;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_READ, &k) != ERROR_SUCCESS) return false;
     RegCloseKey(k);
     return true;
 }
+
+static bool ExplorerMenuInstalled() { return RegKeyExists(kHandlerKey) || RegKeyExists(kMenuKey); }
 
 static void SetRegString(HKEY k, const wchar_t* name, const std::wstring& v) {
     RegSetValueExW(k, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(v.c_str()),
                    static_cast<DWORD>((v.size() + 1) * sizeof(wchar_t)));
 }
 
+static bool SetRegDefault(const std::wstring& path, const std::wstring& value, const wchar_t* extraName = nullptr,
+                          const wchar_t* extraValue = nullptr) {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, path.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &k, nullptr) != ERROR_SUCCESS)
+        return false;
+    SetRegString(k, nullptr, value);
+    if (extraName) SetRegString(k, extraName, extraValue);
+    RegCloseKey(k);
+    return true;
+}
+
 static void SetExplorerMenu(bool on) {
     RegDeleteTreeW(HKEY_CURRENT_USER, kMenuKey);
+    RegDeleteTreeW(HKEY_CURRENT_USER, kHandlerKey);
+    RegDeleteTreeW(HKEY_CURRENT_USER, kClsidKey);
     if (!on) return;
     const std::wstring exe = ExePath();
+
+    const std::wstring dll = ExeDir() + L"\\" + kMenuDllName;
+    if (FileExists(dll)) {
+        if (SetRegDefault(kClsidKey, L"screenBlank menu") &&
+            SetRegDefault(std::wstring(kClsidKey) + L"\\InprocServer32", dll, L"ThreadingModel", L"Apartment") &&
+            SetRegDefault(kHandlerKey, kMenuClsid))
+            return;
+        RegDeleteTreeW(HKEY_CURRENT_USER, kHandlerKey);
+        RegDeleteTreeW(HKEY_CURRENT_USER, kClsidKey);
+    }
+
     HKEY root;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kMenuKey, 0, nullptr, 0, KEY_WRITE, nullptr, &root, nullptr) != ERROR_SUCCESS)
         return;
@@ -1641,7 +1675,10 @@ static void Sweep() {
     }
 }
 
+static void PublishMenuState();
+
 static void UpdateState() {
+    PublishMenuState();
     bool anyBlank = false, anyDim = false;
     for (auto* o : g_overlays) {
         if (o->closing) continue;
@@ -1916,6 +1953,23 @@ static int OpenScreens() {
     for (const auto& m : g_monitors)
         if (IsScreenOpen(m)) ++n;
     return n;
+}
+
+// Tells the Explorer menu DLL which screens are connected and which are open, so it can gray
+// out entries that would blank or turn off the last open screen.
+static void PublishMenuState() {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kStateKey, 0, nullptr, 0, KEY_WRITE, nullptr, &k, nullptr) != ERROR_SUCCESS)
+        return;
+    DWORD connected = static_cast<DWORD>(ConnectedScreens());
+    RegSetValueExW(k, L"Connected", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&connected), sizeof(connected));
+    std::wstring open;
+    for (const auto& m : g_monitors)
+        if (IsScreenOpen(m)) open += m.device + L'\0';
+    open += L'\0';
+    RegSetValueExW(k, L"Open", 0, REG_MULTI_SZ, reinterpret_cast<const BYTE*>(open.c_str()),
+                   static_cast<DWORD>((open.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(k);
 }
 
 // Safety net: if screens got blanked/dimmed/unplugged until none is open, open one.
@@ -2253,6 +2307,7 @@ static void ExitApp() {
     }
     RemoveHooks();
     SetThreadExecutionState(ES_CONTINUOUS);
+    RegDeleteTreeW(HKEY_CURRENT_USER, kStateKey);  // the menu DLL then stops graying anything
     TrayRemove();
     DestroyWindow(g_main);
 }
